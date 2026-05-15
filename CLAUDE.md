@@ -48,18 +48,22 @@ hookscale/
 
 ### Pipeline (gerar_videos.py)
 
-Single-pass por combinação: um `ffmpeg` por vídeo final, sem arquivos intermediários.
+**Duas fases** para N hooks × M bodies × K ctas:
 
+**Fase 1** — normaliza cada clip uma única vez para MPEG-TS temporário (N+M+K encodes):
 ```
-ffmpeg -i HOOK -i BODY -i CTA \
-  -filter_complex "[0:v]scale,fps,format[v0]; ... [v0][a0][v1][a1][v2][a2]concat=n=3[v][a]" \
-  -c:v h264_nvenc ... OUT.mp4
+ffmpeg -i SRC -filter_complex "[0:v]scale,fps,format[v];[0:a]aresample[a]" \
+  -map [v] -map [a] -c:v h264_nvenc ... -c:a aac -f mpegts CATEGORIA_IDX.ts
 ```
 
-Isso garante:
-- Sem colisão de stems entre pastas (bug histórico do design com .ts)
-- fps unificado no grafo (sem judder nas transições)
-- Um único encode por combinação
+**Fase 2** — N×M×K concats por stream copy (sem reencode, quase instantâneo):
+```
+ffmpeg -f concat -safe 0 -i list.txt -c copy -movflags +faststart OUT.mp4
+```
+
+Vantagem: para 27 vídeos, encoda 9 clips em vez de 27 completos. Para 125, encoda 15 em vez de 125. Ganho cresce com o número de combinações.
+
+Os `.ts` temporários ficam em `OUTPUT_DIR/_tmp_norm/` durante a execução e são **apagados automaticamente** ao terminar (use `--keep-temp` para manter, útil em debug).
 
 ### Detecção de GPU (detectar_encoder)
 
@@ -81,6 +85,7 @@ Spawna `gerar_videos.py` via `subprocess.Popen`. Lê stdout linha a linha em thr
 | `--width/height` | `1080/1920` | target fixo (clips sempre 1080×1920) |
 | `--fps` | `30.0` | target fixo |
 | `--limit` | `0` | 0 = todos; útil para testes |
+| `--keep-temp` | off | mantém `_tmp_norm/` após terminar (debug) |
 
 ## Formato alvo
 
@@ -88,7 +93,7 @@ Spawna `gerar_videos.py` via `subprocess.Popen`. Lê stdout linha a linha em thr
 
 ## O que NÃO fazer
 
-- Não voltar ao design de duas fases com `.ts` — causava colisão de stems e judder (ver histórico)
+- Não usar o design de duas fases com cache persistente entre execuções — o bug histórico era exatamente esse: `.ts` obsoletos de execuções anteriores sendo reusados (stems coincidentes). O design atual usa pasta temp nova a cada execução (`_tmp_norm/`), sem cache cross-run.
 - Não usar frame < 256×256 no teste de encoder — NVENC rejeita frames pequenos
 - Não versionar clips de vídeo (mp4/ts) — arquivos gigantes, excluídos no .gitignore
 - Não commitar pastas OUTPUT_*, _normalized, _logs, _lists

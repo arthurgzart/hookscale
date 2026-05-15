@@ -1,18 +1,19 @@
 """
-Gerador de Videos - Neuro Sense
-=================================
-Pipeline single-pass por combinacao HOOK x BODY x CTA.
-  - Sem arquivos intermediarios .ts (elimina colisao de stems)
-  - fps/resolucao unificados no mesmo grafo (sem judder nas transicoes)
-  - Suporte a GPU: NVENC / QSV / AMF com fallback automatico para CPU
+Gerador de Videos - Hookscale
+================================
+Pipeline 2 fases para qualquer N hooks x M bodies x K ctas:
+  Fase 1 — normaliza cada clip UMA VEZ para .ts temporario (N+M+K encodes)
+  Fase 2 — junta combinacoes por stream copy, sem reencoding (quase instantaneo)
+
+Resultado: encoda apenas N+M+K clips em vez de N*M*K videos completos.
 
 Uso:
-  python gerar_videos.py                        # auto-detect GPU, 4 workers
-  python gerar_videos.py --encoder nvenc        # forcas NVIDIA
-  python gerar_videos.py --workers 6 --limit 5 # teste rapido
+  python gerar_videos.py --hook pasta/ --body pasta/ --cta pasta/ --output pasta/
+  python gerar_videos.py --encoder nvenc --workers 4 --limit 5
+  python gerar_videos.py --keep-temp    # nao apaga .ts temporarios ao terminar
 """
 
-import subprocess, sys, json, os, threading
+import subprocess, sys, json, os, shutil, threading
 from itertools import product
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,14 +27,15 @@ def _resolve_paths():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--hook");   ap.add_argument("--body");  ap.add_argument("--cta")
     ap.add_argument("--output")
-    ap.add_argument("--preset",  default="fast")
-    ap.add_argument("--encoder", default="auto",
+    ap.add_argument("--preset",    default="fast")
+    ap.add_argument("--encoder",   default="auto",
                     choices=["auto", "nvenc", "qsv", "amf", "libx264"])
-    ap.add_argument("--workers", type=int,   default=4)
-    ap.add_argument("--limit",   type=int,   default=0)
-    ap.add_argument("--width",   type=int,   default=1080)
-    ap.add_argument("--height",  type=int,   default=1920)
-    ap.add_argument("--fps",     type=float, default=30.0)
+    ap.add_argument("--workers",   type=int,  default=4)
+    ap.add_argument("--limit",     type=int,  default=0)
+    ap.add_argument("--width",     type=int,  default=1080)
+    ap.add_argument("--height",    type=int,  default=1920)
+    ap.add_argument("--fps",       type=float, default=30.0)
+    ap.add_argument("--keep-temp", action="store_true")
     known, _ = ap.parse_known_args()
 
     VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
@@ -129,7 +131,6 @@ def detectar_encoder(preferencia: str, preset_cpu: str) -> tuple[str, list[str]]
     except Exception:
         return "libx264 (CPU - ffmpeg falhou)", cpu_params
 
-    # ordem de preferencia: nvenc > qsv > amf (ou o que o usuario pediu)
     if preferencia == "auto":
         candidatos = ["h264_nvenc", "h264_qsv", "h264_amf"]
     else:
@@ -144,12 +145,11 @@ def detectar_encoder(preferencia: str, preset_cpu: str) -> tuple[str, list[str]]
     return "libx264 (CPU)", cpu_params
 
 
-# ── pipeline single-pass (hook + body + cta → mp4 final) ────────────────────
-def gerar_video(hook: Path, body: Path, cta: Path,
-                out: Path, enc_params: list[str],
-                tw: int, th: int, fps_val: float,
-                com_audio: bool) -> tuple[bool, str]:
-    """Concatena 3 clips com filter_complex numa unica passada de encode."""
+# ── FASE 1: normalizar 1 clip para .ts ───────────────────────────────────────
+def normalizar(src: Path, dst: Path, enc_params: list[str],
+               tw: int, th: int, fps_val: float,
+               com_audio: bool) -> tuple[bool, str]:
+    """Encoda src para MPEG-TS com params identicos para todos os clips."""
     if tw % 2: tw += 1
     if th % 2: th += 1
 
@@ -159,22 +159,38 @@ def gerar_video(hook: Path, body: Path, cta: Path,
     af = "aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
 
     if com_audio:
-        fc = (f"[0:v]{vf}[v0];[1:v]{vf}[v1];[2:v]{vf}[v2];"
-              f"[0:a]{af}[a0];[1:a]{af}[a1];[2:a]{af}[a2];"
-              f"[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[v][a]")
+        fc = f"[0:v]{vf}[v];[0:a]{af}[a]"
         maps = ["-map", "[v]", "-map", "[a]", *enc_params,
                 "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2"]
     else:
-        fc = (f"[0:v]{vf}[v0];[1:v]{vf}[v1];[2:v]{vf}[v2];"
-              f"[v0][v1][v2]concat=n=3:v=1:a=0[v]")
+        fc = f"[0:v]{vf}[v]"
         maps = ["-map", "[v]", *enc_params]
 
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-           "-i", str(hook), "-i", str(body), "-i", str(cta),
+           "-i", str(src),
            "-filter_complex", fc, *maps,
-           "-movflags", "+faststart", str(out)]
+           "-f", "mpegts", str(dst)]
 
     r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode == 0, r.stderr
+
+
+# ── FASE 2: concat 3 .ts por stream copy (sem reencoding) ────────────────────
+def concat_copy(h_ts: Path, b_ts: Path, c_ts: Path,
+                out: Path, list_path: Path) -> tuple[bool, str]:
+    """Une 3 segmentos normalizados por stream copy. Sem reencode."""
+    list_path.write_text(
+        f"file '{str(h_ts).replace(chr(92), '/')}'\n"
+        f"file '{str(b_ts).replace(chr(92), '/')}'\n"
+        f"file '{str(c_ts).replace(chr(92), '/')}'\n",
+        encoding="utf-8")
+
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           "-f", "concat", "-safe", "0", "-i", str(list_path),
+           "-c", "copy", "-movflags", "+faststart", str(out)]
+
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    list_path.unlink(missing_ok=True)
     return r.returncode == 0, r.stderr
 
 
@@ -197,20 +213,21 @@ def check_files(lst, label):
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 def main():
-    args = sys.argv[1:]
-    limit   = ARGS.limit
-    workers = ARGS.workers
-    preset  = ARGS.preset
-    encoder = ARGS.encoder
-    tw      = ARGS.width
-    th      = ARGS.height
-    fps_val = ARGS.fps
+    args_raw = sys.argv[1:]
+    limit     = ARGS.limit
+    workers   = ARGS.workers
+    preset    = ARGS.preset
+    encoder   = ARGS.encoder
+    tw        = ARGS.width
+    th        = ARGS.height
+    fps_val   = ARGS.fps
+    keep_temp = ARGS.keep_temp
 
-    if "--fast" in args:
+    if "--fast" in args_raw:
         preset = "ultrafast"
 
     print("=" * 65)
-    print("  NEURO SENSE - GERADOR DE VIDEOS")
+    print("  HOOKSCALE - GERADOR DE VIDEOS")
     print(f"  workers={workers}  encoder={encoder}  preset(cpu)={preset}")
     if limit: print(f"  *** TESTE: primeiras {limit} combinacoes ***")
     print("=" * 65)
@@ -246,8 +263,10 @@ def main():
     print(f"\n[TARGET] {tw}x{th}  fps={fps_val}  audio={'sim' if com_audio else 'nao'}")
 
     OUTPUT_DIR.mkdir(exist_ok=True)
-    LOG_DIR = OUTPUT_DIR / "_logs"; LOG_DIR.mkdir(exist_ok=True)
+    LOG_DIR  = OUTPUT_DIR / "_logs";  LOG_DIR.mkdir(exist_ok=True)
+    LIST_DIR = OUTPUT_DIR / "_lists"; LIST_DIR.mkdir(exist_ok=True)
 
+    n_clips = len(todos)
     hook_ids = [f.stem for f in HOOKS]
     body_ids = [f.stem for f in BODIES]
     cta_ids  = [f.stem for f in CTAS]
@@ -261,56 +280,127 @@ def main():
         combinacoes = combinacoes[:limit]
     total = len(combinacoes)
 
+    # ════════════════════════════════════════════════════════════
+    # FASE 1 — normalizar N+M+K clips uma unica vez
+    # ════════════════════════════════════════════════════════════
     print(f"\n{'='*65}")
-    print(f"  {total} videos  ({workers} em paralelo)  encoder: {enc_label}")
-    print(f"{'='*65}\n")
+    print(f"  FASE 1: normalizando {n_clips} clips -> .ts  (encoder: {enc_label})")
+    print(f"{'='*65}")
 
-    def job(idx, hi, hook, bi, body, ci, cta):
-        nome = f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.mp4"
-        out  = OUTPUT_DIR / nome
-        dur_esp = dur_cache[hook] + dur_cache[body] + dur_cache[cta]
+    tmp_dir = OUTPUT_DIR / "_tmp_norm"
+    tmp_dir.mkdir(exist_ok=True)
 
-        if out.exists() and out.stat().st_size > 10_000:
-            _, _, _, _, d = get_props(out)
-            if abs(d - dur_esp) <= 0.5:
-                tprint(f"  SKIP  {idx:03d}/{total}  {nome}  ({d:.1f}s)")
-                return "skip", nome, None
-            out.unlink()
+    # nomes unicos por categoria+indice — sem colisao entre pastas
+    norm_map: dict[Path, Path] = {}
+    norm_jobs = []
+    cat_counters: dict[str, int] = {"HOOK": 0, "BODY": 0, "CTA": 0}
+    for cat, src in todos:
+        idx = cat_counters[cat]
+        cat_counters[cat] += 1
+        dst = tmp_dir / f"{cat}_{idx:03d}.ts"
+        norm_map[src] = dst
+        norm_jobs.append((cat, src, dst))
 
-        ok, stderr = gerar_video(hook, body, cta, out, enc_params,
-                                 tw, th, fps_val, com_audio)
-        if ok:
-            _, _, _, _, d = get_props(out)
-            tprint(f"  OK    {idx:03d}/{total}  {nome}  ({d:.1f}s)")
-            return "ok", nome, None
-        tprint(f"  ERRO  {idx:03d}/{total}  {nome}")
-        return "erro", nome, stderr
+    # encoders de GPU tem limite de sessoes simultaneas em placas consumer
+    is_gpu = enc_label != "libx264 (CPU)"
+    f1_workers = min(workers, 3) if is_gpu else workers
 
-    sucesso = 0; skips = 0; falhas = []
+    f1_erros = []
+    f1_ok = 0
 
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {
-            ex.submit(job, idx, hi, hook, bi, body, ci, cta): (idx, hi, bi, ci)
-            for idx, ((hi, hook), (bi, body), (ci, cta)) in enumerate(combinacoes, 1)
-        }
-        for fut in as_completed(futs):
-            idx, hi, bi, ci = futs[fut]
-            try:
-                status, nome, stderr = fut.result()
-                if status == "ok":
-                    sucesso += 1
-                elif status == "skip":
-                    sucesso += 1; skips += 1
-                else:
-                    lp = LOG_DIR / f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.log"
-                    if stderr:
-                        lp.write_text(stderr, encoding="utf-8", errors="replace")
-                        if len(falhas) <= 3:
-                            tprint(f"         {stderr[-250:]}")
-                    falhas.append((idx, nome, lp if stderr else None))
-            except Exception as e:
-                tprint(f"  EXC {idx}: {e}")
-                falhas.append((idx, "?", None))
+    try:
+        with ThreadPoolExecutor(max_workers=f1_workers) as ex:
+            futs = {
+                ex.submit(normalizar, src, dst, enc_params,
+                          tw, th, fps_val, com_audio): (cat, src, dst)
+                for cat, src, dst in norm_jobs
+            }
+            for fut in as_completed(futs):
+                cat, src, dst = futs[fut]
+                try:
+                    ok, stderr = fut.result()
+                    if ok:
+                        f1_ok += 1
+                        tprint(f"  NORM  {cat:<5} {src.name} -> {dst.name}")
+                    else:
+                        f1_erros.append((src.name, stderr))
+                        tprint(f"  ERRO  {cat:<5} {src.name}")
+                        if stderr: tprint(f"        {stderr[-300:]}")
+                except Exception as e:
+                    f1_erros.append((src.name, str(e)))
+                    tprint(f"  EXC   {cat:<5} {src.name}  {e}")
+
+        if f1_erros:
+            print(f"\n[ERRO] {len(f1_erros)} clips falharam na normalizacao.")
+            sys.exit(1)
+        print(f"\n[OK] Fase 1 concluida: {f1_ok}/{n_clips} clips normalizados.\n")
+
+        # ════════════════════════════════════════════════════════════
+        # FASE 2 — N*M*K concats por stream copy (sem reencoding)
+        # ════════════════════════════════════════════════════════════
+        print(f"{'='*65}")
+        print(f"  FASE 2: {total} videos via stream copy  ({workers} em paralelo)")
+        print(f"{'='*65}\n")
+
+        def job_f2(idx, hi, hook, bi, body, ci, cta):
+            nome = f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.mp4"
+            out  = OUTPUT_DIR / nome
+            dur_esp = dur_cache[hook] + dur_cache[body] + dur_cache[cta]
+
+            if out.exists() and out.stat().st_size > 10_000:
+                _, _, _, _, d = get_props(out)
+                if abs(d - dur_esp) <= 0.5:
+                    tprint(f"  SKIP  {idx:03d}/{total}  {nome}  ({d:.1f}s)")
+                    return "skip", nome, None
+                out.unlink()
+
+            h_ts = norm_map[hook]
+            b_ts = norm_map[body]
+            c_ts = norm_map[cta]
+            list_p = LIST_DIR / f"_l{idx:03d}.txt"
+
+            ok, stderr = concat_copy(h_ts, b_ts, c_ts, out, list_p)
+            if ok:
+                _, _, _, _, d = get_props(out)
+                tprint(f"  OK    {idx:03d}/{total}  {nome}  ({d:.1f}s)")
+                return "ok", nome, None
+            tprint(f"  ERRO  {idx:03d}/{total}  {nome}")
+            return "erro", nome, stderr
+
+        sucesso = 0; skips = 0; falhas = []
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {
+                ex.submit(job_f2, idx, hi, hook, bi, body, ci, cta): (idx, hi, bi, ci)
+                for idx, ((hi, hook), (bi, body), (ci, cta)) in enumerate(combinacoes, 1)
+            }
+            for fut in as_completed(futs):
+                idx, hi, bi, ci = futs[fut]
+                try:
+                    status, nome, stderr = fut.result()
+                    if status == "ok":
+                        sucesso += 1
+                    elif status == "skip":
+                        sucesso += 1; skips += 1
+                    else:
+                        lp = LOG_DIR / f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.log"
+                        if stderr:
+                            lp.write_text(stderr, encoding="utf-8", errors="replace")
+                            if len(falhas) <= 3:
+                                tprint(f"         {stderr[-300:]}")
+                        falhas.append((idx, nome, lp if stderr else None))
+                except Exception as e:
+                    tprint(f"  EXC {idx}: {e}")
+                    falhas.append((idx, "?", None))
+
+    finally:
+        if not keep_temp and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if not keep_temp:
+                try:
+                    LIST_DIR.rmdir()  # remove se vazia
+                except OSError:
+                    pass
 
     print(f"\n{'='*65}")
     print(f"  CONCLUIDO: {sucesso}/{total} ok  "
@@ -320,6 +410,8 @@ def main():
         for i, nome, lp in falhas:
             print(f"    [{i:03d}] {nome}" + (f"  -> {lp.name}" if lp else ""))
     print(f"  Saida: {OUTPUT_DIR}")
+    if keep_temp:
+        print(f"  Temp:  {tmp_dir}  (mantida por --keep-temp)")
     print("=" * 65)
 
 

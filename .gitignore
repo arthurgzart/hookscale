@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Video assets e outputs — nunca commitar
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+*.ts
+
+# Pastas geradas em runtime
+OUTPUT_VIDEOS/
+OUTPUT_TESTE/
+_normalized/
+_logs/
+_lists/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/

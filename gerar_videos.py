@@ -36,6 +36,7 @@ def _resolve_paths():
     ap.add_argument("--height",    type=int,  default=1920)
     ap.add_argument("--fps",       type=float, default=30.0)
     ap.add_argument("--keep-temp", action="store_true")
+    ap.add_argument("--title",     default="VIDEO")
     known, _ = ap.parse_known_args()
 
     VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
@@ -222,6 +223,9 @@ def main():
     th        = ARGS.height
     fps_val   = ARGS.fps
     keep_temp = ARGS.keep_temp
+    # sanitiza titulo — remove chars invalidos em nomes de arquivo Windows
+    import re
+    title = re.sub(r'[\\/:*?"<>|]', "_", ARGS.title).strip() or "VIDEO"
 
     if "--fast" in args_raw:
         preset = "ultrafast"
@@ -343,7 +347,7 @@ def main():
         print(f"{'='*65}\n")
 
         def job_f2(idx, hi, hook, bi, body, ci, cta):
-            nome = f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.mp4"
+            nome = f"{title} {idx:03d} - {hi} {bi} {ci}.mp4"
             out  = OUTPUT_DIR / nome
             dur_esp = dur_cache[hook] + dur_cache[body] + dur_cache[cta]
 
@@ -383,7 +387,7 @@ def main():
                     elif status == "skip":
                         sucesso += 1; skips += 1
                     else:
-                        lp = LOG_DIR / f"video_{idx:03d}__H{hi}_B{bi}_C{ci}.log"
+                        lp = LOG_DIR / f"{title} {idx:03d} - {hi} {bi} {ci}.log"
                         if stderr:
                             lp.write_text(stderr, encoding="utf-8", errors="replace")
                             if len(falhas) <= 3:

@@ -34,6 +34,17 @@ class App(tk.Tk):
     def _build_ui(self):
         pad = dict(padx=10, pady=4)
 
+        # ── Titulo do projeto ─────────────────────────────────────────────────
+        frm_titulo = ttk.LabelFrame(self, text="Nome do projeto")
+        frm_titulo.pack(fill="x", **pad)
+        ttk.Label(frm_titulo, text="Titulo:").grid(row=0, column=0, sticky="w", padx=(6, 4), pady=4)
+        self.var_titulo = tk.StringVar(value="VIDEO")
+        ttk.Entry(frm_titulo, textvariable=self.var_titulo, width=50).grid(
+            row=0, column=1, sticky="ew", padx=(0, 6), pady=4)
+        ttk.Label(frm_titulo, text='  ex: "VDO MEDICA"  →  VDO MEDICA 001 - H2 B2 C2.mp4',
+                  foreground="gray").grid(row=0, column=2, sticky="w", padx=(0, 8))
+        frm_titulo.columnconfigure(1, weight=1)
+
         # ── Pastas ────────────────────────────────────────────────────────────
         frm_pastas = ttk.LabelFrame(self, text="Pastas de clips")
         frm_pastas.pack(fill="x", **pad)
@@ -215,6 +226,7 @@ class App(tk.Tk):
         preset  = self.var_preset.get()
         encoder = self.var_encoder.get()
         limit   = self.var_limit.get()
+        titulo  = self.var_titulo.get().strip() or "VIDEO"
 
         cmd = [
             sys.executable, str(script),
@@ -225,6 +237,7 @@ class App(tk.Tk):
             "--workers", str(workers),
             "--encoder", encoder,
             "--preset",  preset,
+            "--title",   titulo,
         ]
         if limit > 0:
             cmd += ["--limit", str(limit)]
